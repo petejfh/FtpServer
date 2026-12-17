@@ -63,6 +63,10 @@ namespace FubarDev.FtpServer
 
         private readonly Channel<IServerCommand> _serverCommandChannel;
 
+        // Data transfers run on the server command loop, not on the command dispatcher. The gate lets the dispatcher
+        // hold back filesystem commands until a queued or running transfer has finished.
+        private readonly DataTransferGate _transferGate = new DataTransferGate();
+
         private readonly Pipe _socketCommandPipe = new Pipe();
 
         private readonly Pipe _socketResponsePipe = new Pipe();
@@ -214,7 +218,7 @@ namespace FubarDev.FtpServer
 
             parentFeatures.Set<IConnectionFeature>(connectionFeature);
             parentFeatures.Set<ISecureConnectionFeature>(secureConnectionFeature);
-            parentFeatures.Set<IServerCommandFeature>(new ServerCommandFeature(_serverCommandChannel));
+            parentFeatures.Set<IServerCommandFeature>(new ServerCommandFeature(new DataTransferGate.TrackingWriter(_serverCommandChannel.Writer, _transferGate)));
             parentFeatures.Set<INetworkStreamFeature>(_networkStreamFeature);
             parentFeatures.Set<IFtpConnectionEventHost>(this);
             parentFeatures.Set<IFtpConnectionStatusCheck>(_idleCheck);
@@ -611,8 +615,18 @@ namespace FubarDev.FtpServer
                     while (serverCommandReader.TryRead(out var response))
                     {
                         _logger?.LogTrace("Executing server command \"{response}\"", response);
-                        await _serverCommandExecutor.ExecuteAsync(response, cancellationToken)
-                           .ConfigureAwait(false);
+                        try
+                        {
+                            await _serverCommandExecutor.ExecuteAsync(response, cancellationToken)
+                               .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (response is DataConnectionServerCommand)
+                            {
+                                _transferGate.End();
+                            }
+                        }
                     }
                 }
             }
@@ -808,6 +822,14 @@ namespace FubarDev.FtpServer
 
                         while (commandReader.TryRead(out var command))
                         {
+                            // A queued or running data transfer owns the connection's back-end resources: wait for it,
+                            // except for commands that control the transfer or the connection.
+                            if (!DataTransferGate.IsAllowedDuringTransfer(command))
+                            {
+                                await _transferGate.WaitIdleAsync(cancellationToken)
+                                   .ConfigureAwait(false);
+                            }
+
                             PublishEvent(new FtpConnectionCommandReceivedEvent(command));
                             _logger?.Command(this, command);
                             var context = new FtpContext(command, _serverCommandChannel, this);
